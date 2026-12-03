@@ -1,0 +1,37 @@
+# Compiled binaries & build artifacts (MSVC / GCC / Clang)
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.o
+*.out
+*.so
+*.dylib
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Battle logs, mined datasets & temporary files
+bots/*/logs/
+*.log
+*.jsonl
+tmp/
+
+# Secrets & credentials
+.env
+*.token
+*.key
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
