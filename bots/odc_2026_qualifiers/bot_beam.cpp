@@ -466,7 +466,7 @@ Move choose_move(const State& root, int tl, TP deadline) {
         if (!dup) mc.push_back(m);
     }
 
-    // ---- opponent candidates: policy + most dangerous replies ----
+    // ---- opponent candidates: policy + 2 most dangerous replies ----
     vector<Move> om = gen_full_moves(root, false, tl, 6, 2);
     vector<pair<double, int>> osc;
     for (int j = 0; j < (int)om.size(); ++j) {
@@ -478,42 +478,111 @@ Move choose_move(const State& root, int tl, TP deadline) {
     vector<Move> oc;
     vector<double> ow;
     oc.push_back(opol); ow.push_back(2.0);
-    for (int i = 0; i < (int)osc.size() && i < 5; ++i) {
+    for (int i = 0; i < (int)osc.size() && i < 3; ++i) {
         oc.push_back(om[osc[i].second]);
         ow.push_back(1.0);
     }
 
-    vector<int> alive(mc.size());
-    iota(alive.begin(), alive.end(), 0);
-    int bestIdx = 0;
-
-    const int depths[] = {0, 1, 2, 3, 5, 7, 10};
-    for (int d : depths) {
-        if (d >= tl) break;
-        vector<pair<double, int>> res;
-        bool ok = true;
-        for (int idx : alive) {
-            double mean = 0, sw = 0, mnv = 1e30;
-            for (size_t j = 0; j < oc.size(); ++j) {
-                if (chrono::steady_clock::now() > deadline) { ok = false; break; }
-                bool timed_out = false;
-                double v = rollout(root, mc[idx], oc[j], d, tl, deadline, timed_out);
-                if (timed_out) { ok = false; break; }
-                mean += ow[j] * v; sw += ow[j];
-                mnv = min(mnv, v);
-            }
-            if (!ok) break;
-            res.push_back({0.7 * mean / sw + 0.3 * mnv, idx});
+    // ---- Ply 1: score top 24 root moves against oc ----
+    struct Ply1Res {
+        double p1_score;
+        double best_score;
+        int idx;
+        State s_main;
+    };
+    vector<Ply1Res> p1;
+    int lim1 = min((int)mc.size(), 24);
+    for (int i = 0; i < lim1; ++i) {
+        if (chrono::steady_clock::now() > deadline) break;
+        double mean = 0, sw = 0, mnv = 1e30;
+        State sm = root;
+        for (size_t j = 0; j < oc.size(); ++j) {
+            State t = root;
+            step_state(t, mc[i], oc[j]);
+            if (j == 0) sm = t;
+            double v = eval_state(t, tl - 1);
+            mean += ow[j] * v; sw += ow[j];
+            mnv = min(mnv, v);
         }
-        if (!ok) break;
-        sort(res.begin(), res.end(), [](auto& a, auto& b) { return a.first > b.first; });
-        bestIdx = res[0].second;
-        size_t keep = max<size_t>(5, (res.size() * 6) / 10);
-        if (keep > res.size()) keep = res.size();
-        alive.clear();
-        for (size_t i = 0; i < keep; ++i) alive.push_back(res[i].second);
+        double s1 = 0.7 * mean / sw + 0.3 * mnv;
+        p1.push_back({s1, s1, i, sm});
     }
-    return mc[bestIdx];
+    if (p1.empty()) return mc[0];
+    sort(p1.begin(), p1.end(), [](const Ply1Res& a, const Ply1Res& b) { return a.p1_score > b.p1_score; });
+    int bestIdx = p1[0].idx;
+    if (tl <= 1) return mc[bestIdx];
+
+    // ---- Ply 2 Beam: expand top 10 root moves against opol2 ----
+    struct BeamNode {
+        int root_idx;
+        double p1_score;
+        double score;
+        State st;
+    };
+    vector<BeamNode> beam2;
+    int B1 = min((int)p1.size(), 10);
+    for (int b = 0; b < B1; ++b) {
+        if (chrono::steady_clock::now() > deadline) break;
+        const State& s1 = p1[b].s_main;
+        Move op2 = policy_move(s1, false, tl - 1);
+        vector<Move> m2 = gen_full_moves(s1, true, tl - 1, 5, 2);
+        m2.push_back(policy_move(s1, true, tl - 1));
+        vector<pair<double, State>> cand2;
+        for (size_t k = 0; k < m2.size() && k < 16; ++k) {
+            State s2 = s1;
+            step_state(s2, m2[k], op2);
+            cand2.push_back({eval_state(s2, tl - 2), s2});
+        }
+        sort(cand2.begin(), cand2.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+        for (int r = 0; r < (int)cand2.size() && r < 2; ++r) {
+            beam2.push_back({p1[b].idx, p1[b].p1_score, cand2[r].first, cand2[r].second});
+        }
+    }
+    if (beam2.empty() || tl <= 2) {
+        if (!beam2.empty()) {
+            sort(beam2.begin(), beam2.end(), [](const BeamNode& a, const BeamNode& b) {
+                return (0.3 * a.p1_score + 0.7 * a.score) > (0.3 * b.p1_score + 0.7 * b.score);
+            });
+            return mc[beam2[0].root_idx];
+        }
+        return mc[bestIdx];
+    }
+    sort(beam2.begin(), beam2.end(), [](const BeamNode& a, const BeamNode& b) { return a.score > b.score; });
+    bestIdx = beam2[0].root_idx;
+
+    // ---- Ply 3 + 3-turn rollout on top 12 beam states ----
+    int B2 = min((int)beam2.size(), 12);
+    double best_final = -1e30;
+    int final_idx = bestIdx;
+    bool any_p3 = false;
+    for (int b = 0; b < B2; ++b) {
+        if (chrono::steady_clock::now() > deadline) break;
+        const State& s2 = beam2[b].st;
+        Move op3 = policy_move(s2, false, tl - 2);
+        vector<Move> m3 = gen_full_moves(s2, true, tl - 2, 4, 1);
+        m3.push_back(policy_move(s2, true, tl - 2));
+        for (size_t k = 0; k < m3.size() && k < 8; ++k) {
+            if (chrono::steady_clock::now() > deadline) break;
+            State s3 = s2;
+            step_state(s3, m3[k], op3);
+            int rem_tl = tl - 3;
+            int rsteps = min(rem_tl, 3);
+            for (int r = 0; r < rsteps; ++r) {
+                Move ra = policy_move(s3, true, rem_tl);
+                Move rb = policy_move(s3, false, rem_tl);
+                step_state(s3, ra, rb);
+                --rem_tl;
+            }
+            double v = eval_state(s3, rem_tl);
+            double comb = 0.25 * beam2[b].p1_score + 0.75 * v;
+            any_p3 = true;
+            if (comb > best_final) {
+                best_final = comb;
+                final_idx = beam2[b].root_idx;
+            }
+        }
+    }
+    return mc[any_p3 ? final_idx : bestIdx];
 }
 
 int main() {
